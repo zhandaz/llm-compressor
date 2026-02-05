@@ -29,6 +29,30 @@ if TYPE_CHECKING:
 __all__ = ["SequentialPipeline"]
 
 
+def _subgraph_has_active_hooks(subgraph, model: torch.nn.Module) -> bool:
+    """
+    Check if any module in this subgraph has active calibration hooks.
+    
+    When resuming from a checkpoint, layers that are already quantized
+    won't have hooks registered. This allows us to skip the calibration
+    pass for those subgraphs, saving significant time.
+    
+    :param subgraph: the subgraph to check
+    :param model: the model containing the modules
+    :return: True if the subgraph has active hooks that need calibration
+    """
+    for node in subgraph.graph.nodes:
+        if node.op == "call_module":
+            module = model.get_submodule(node.target)
+            # Check for forward hooks (used by GPTQ and other modifiers)
+            if hasattr(module, "_forward_hooks") and module._forward_hooks:
+                return True
+            # Check for forward pre hooks
+            if hasattr(module, "_forward_pre_hooks") and module._forward_pre_hooks:
+                return True
+    return False
+
+
 @CalibrationPipeline.register("sequential")
 class SequentialPipeline(CalibrationPipeline):
     @staticmethod
@@ -102,14 +126,25 @@ class SequentialPipeline(CalibrationPipeline):
                 calib_desc = f"({subgraph_index + 1}/{num_subgraphs}): Calibrating"
                 prop_desc = f"({subgraph_index + 1}/{num_subgraphs}): Propagating"
 
+                # Check if this subgraph has any active calibration hooks.
+                # If not (e.g. already-quantized layers on resume), skip calibration.
+                needs_calibration = _subgraph_has_active_hooks(subgraph, model)
+
                 # reduce memory movement by keeping modules onloaded
                 with disable_offloading():
-                    # do a preliminary pass to trigger modifier hooks
-                    for batch_idx in tqdm(range(len(dataloader)), desc=calib_desc):
-                        inputs = activations.fetch(batch_idx, subgraph.input_names)
-                        subgraph.forward(model, **inputs)
+                    if needs_calibration:
+                        # do a preliminary pass to trigger modifier hooks
+                        for batch_idx in tqdm(range(len(dataloader)), desc=calib_desc):
+                            inputs = activations.fetch(batch_idx, subgraph.input_names)
+                            subgraph.forward(model, **inputs)
 
-                    LifecycleCallbacks.sequential_epoch_end(subgraph)
+                        LifecycleCallbacks.sequential_epoch_end(subgraph)
+                    else:
+                        # Skip calibration - no hooks to trigger
+                        tqdm.write(
+                            f"({subgraph_index + 1}/{num_subgraphs}): "
+                            f"Skipping calibration (no active hooks)"
+                        )
 
                     # this pass does not trigger modifier hooks
                     # and is only used for capturing outputs of newly compressed modules

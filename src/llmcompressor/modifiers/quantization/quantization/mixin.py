@@ -19,6 +19,7 @@ from compressed_tensors.quantization import (
     preset_name_to_scheme,
 )
 from compressed_tensors.utils import match_named_modules
+from loguru import logger
 from pydantic import Field, PrivateAttr, field_validator
 from torch.utils.hooks import RemovableHandle
 
@@ -227,10 +228,44 @@ class QuantizationMixin(HooksMixin):
         if targets_embeddings(model, targets):
             untie_word_embeddings(model)
 
+        attn_modules = 0
+        attn_with_input_act = 0
+        attn_q_obs = 0
+        attn_k_obs = 0
+        attn_v_obs = 0
+        attn_bits: dict[int, int] = {}
+
         for _, module in match_named_modules(model, self.resolved_targets, self.ignore):
             self._initialize_observers(module)
             self._calibration_hooks |= self._initialize_hooks(module)
             apply_calibration_status(module)
+
+            if is_attention_module(module):
+                attn_modules += 1
+                scheme = getattr(module, "quantization_scheme", None)
+                if scheme is not None and scheme.input_activations is not None:
+                    attn_with_input_act += 1
+                    num_bits = scheme.input_activations.num_bits
+                    attn_bits[num_bits] = attn_bits.get(num_bits, 0) + 1
+                if hasattr(module, "q_observer"):
+                    attn_q_obs += 1
+                if hasattr(module, "k_observer"):
+                    attn_k_obs += 1
+                if hasattr(module, "v_observer"):
+                    attn_v_obs += 1
+        
+        if attn_modules > 0:
+            logger.info(
+                "Attention quantization stats: attn_modules={}, "
+                "input_act_schemes={}, num_bits={}, "
+                "q_observer={}, k_observer={}, v_observer={}",
+                attn_modules,
+                attn_with_input_act,
+                dict(sorted(attn_bits.items())),
+                attn_q_obs,
+                attn_k_obs,
+                attn_v_obs,
+            )
 
         model.apply(enable_quantization)  # quantize at the same time as calibrate
 
