@@ -29,28 +29,33 @@ if TYPE_CHECKING:
 __all__ = ["SequentialPipeline"]
 
 
-def _subgraph_has_active_hooks(subgraph, model: torch.nn.Module) -> bool:
-    """
-    Check if any module in this subgraph has active calibration hooks.
-    
-    When resuming from a checkpoint, layers that are already quantized
-    won't have hooks registered. This allows us to skip the calibration
-    pass for those subgraphs, saving significant time.
-    
-    :param subgraph: the subgraph to check
-    :param model: the model containing the modules
-    :return: True if the subgraph has active hooks that need calibration
-    """
-    for node in subgraph.graph.nodes:
-        if node.op == "call_module":
-            module = model.get_submodule(node.target)
-            # Check for forward hooks (used by GPTQ and other modifiers)
-            if hasattr(module, "_forward_hooks") and module._forward_hooks:
-                return True
-            # Check for forward pre hooks
-            if hasattr(module, "_forward_pre_hooks") and module._forward_pre_hooks:
-                return True
-    return False
+def _print_subgraph_params(
+    subgraph,
+    model: torch.nn.Module,
+    module_name_map: dict[torch.nn.Module, str],
+    subgraph_index: int,
+    max_params: int = 25,
+) -> None:
+    params = []
+    seen = set()
+    for module in subgraph.submodules(model, recurse=True):
+        mod_name = module_name_map.get(module)
+        if not mod_name:
+            continue
+        for param_name, param in module.named_parameters(recurse=False):
+            full_name = f"{mod_name}.{param_name}" if param_name else mod_name
+            if full_name in seen:
+                continue
+            seen.add(full_name)
+            params.append((full_name, tuple(param.shape), str(param.dtype)))
+
+    params.sort(key=lambda x: x[0])
+    total_params = len(params)
+    print(f"Subgraph {subgraph_index}: params={total_params}")
+    for name, shape, dtype in params[:max_params]:
+        print(f"  - {name}: shape={shape}, dtype={dtype}")
+    if total_params > max_params:
+        print(f"  ... {total_params - max_params} more")
 
 
 @CalibrationPipeline.register("sequential")
@@ -100,6 +105,10 @@ class SequentialPipeline(CalibrationPipeline):
         sample_input = next(iter(dataloader))
         subgraphs = trace_subgraphs(model, sample_input, sequential_targets, ignore)
         num_subgraphs = len(subgraphs)
+        module_name_map = {module: name for name, module in model.named_modules()}
+        calibration_start_subgraph = getattr(
+            dataset_args, "sequential_calibration_start_subgraph", None
+        )
 
         LifecycleCallbacks.calibration_epoch_start()
 
@@ -126,9 +135,19 @@ class SequentialPipeline(CalibrationPipeline):
                 calib_desc = f"({subgraph_index + 1}/{num_subgraphs}): Calibrating"
                 prop_desc = f"({subgraph_index + 1}/{num_subgraphs}): Propagating"
 
-                # Check if this subgraph has any active calibration hooks.
-                # If not (e.g. already-quantized layers on resume), skip calibration.
-                needs_calibration = _subgraph_has_active_hooks(subgraph, model)
+                _print_subgraph_params(
+                    subgraph,
+                    model,
+                    module_name_map,
+                    subgraph_index,
+                )
+
+                if calibration_start_subgraph is not None:
+                    needs_calibration = subgraph_index >= calibration_start_subgraph
+                    skip_reason = f"subgraph_index < {calibration_start_subgraph}"
+                else:
+                    needs_calibration = True
+                    skip_reason = ""
 
                 # reduce memory movement by keeping modules onloaded
                 with disable_offloading():
@@ -140,10 +159,9 @@ class SequentialPipeline(CalibrationPipeline):
 
                         LifecycleCallbacks.sequential_epoch_end(subgraph)
                     else:
-                        # Skip calibration - no hooks to trigger
                         tqdm.write(
                             f"({subgraph_index + 1}/{num_subgraphs}): "
-                            f"Skipping calibration (no active hooks)"
+                            f"Skipping calibration ({skip_reason})"
                         )
 
                     # this pass does not trigger modifier hooks

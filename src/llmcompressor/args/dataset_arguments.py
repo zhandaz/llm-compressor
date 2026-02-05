@@ -230,6 +230,16 @@ class DatasetArguments(CustomDatasetArguments):
             "definition"
         },
     )
+    sequential_calibration_start_subgraph: int | None = field(
+        default=None,
+        metadata={
+            "help": (
+                "If set, skip calibration for sequential subgraphs with index less "
+                "than this value. Subgraph index 0 is the prefix before the first "
+                "sequential target."
+            )
+        },
+    )
     sequential_offload_device: str = field(
         default="cpu",
         metadata={

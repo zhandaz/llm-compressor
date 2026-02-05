@@ -171,7 +171,10 @@ class Oneshot:
         self.processor = self.model_args.processor
         self.recipe = self.recipe_args.recipe
 
-    def __call__(self):
+    def __call__(
+        self,
+        post_init_callback: Callable[["PreTrainedModel"], None] | None = None,
+    ):
         """
         Performs one-shot calibration.
 
@@ -180,6 +183,8 @@ class Oneshot:
         are executed sequentially, and the modified model is saved during
         postprocessing.
 
+        :param post_init_callback: Optional callback called after MoE module replacement
+            but before calibration starts. Useful for loading checkpoints.
         """
 
         calibration_dataloader = get_calibration_dataloader(
@@ -188,6 +193,7 @@ class Oneshot:
         self.apply_recipe_modifiers(
             calibration_dataloader=calibration_dataloader,
             recipe_stage=self.recipe_args.stage,
+            post_init_callback=post_init_callback,
         )
         post_process(
             model_args=self.model_args,
@@ -199,6 +205,7 @@ class Oneshot:
         self,
         calibration_dataloader: DataLoader | None,
         recipe_stage: str | None = None,
+        post_init_callback: Callable[["PreTrainedModel"], None] | None = None,
     ):
         """
         Applies recipe modifiers to the model during the lifecycle.
@@ -208,6 +215,9 @@ class Oneshot:
 
 
         :param: calibration_dataloader: Dataloader for calibration data.
+        :param: post_init_callback: Optional callback called after MoE module replacement
+            but before calibration starts. Useful for loading checkpoints that contain
+            MoE module parameters.
 
         Raises:
             RuntimeError: If any modifier fails during execution.
@@ -231,6 +241,13 @@ class Oneshot:
                 calib_data=calibration_dataloader,
                 sequential_targets=self.dataset_args.sequential_targets,
             )
+
+            # Call post-init callback if provided (e.g., to load delta checkpoints).
+            # This runs after MoE replacement and quantization init, so the model
+            # can accept all checkpoint parameters including attention scales.
+            if post_init_callback is not None:
+                post_init_callback(self.model)
+
             user_pipeline = self.dataset_args.pipeline
             pipeline = CalibrationPipeline.from_modifiers(
                 session.lifecycle.recipe.modifiers, user=user_pipeline
@@ -297,11 +314,14 @@ def oneshot(
         "project_per_layer_inputs",
     ],
     sequential_targets: list[str] | None = None,
+    sequential_calibration_start_subgraph: int | None = None,
     sequential_offload_device: str = "cpu",
     quantization_aware_calibration: bool = True,
     # Miscellaneous arguments
     output_dir: str | None = None,
     log_dir: str | None = None,
+    # Callback arguments
+    post_init_callback: Callable[["PreTrainedModel"], None] | None = None,
     **kwargs,
 ) -> PreTrainedModel:
     """
@@ -381,6 +401,9 @@ def oneshot(
         This is typically a single DecoderLayer. Not specifying this argument will
         cause the sequential pipeline to default to using the `no_split_params`
         specified by the HF model definition
+    :param sequential_calibration_start_subgraph: If set, skip calibration for
+        sequential subgraphs with index less than this value. Subgraph index 0 is the
+        prefix before the first sequential target.
     :param sequential_offload_device: Device used to offload intermediate activations
         between sequential layers. It is recommended to use `cuda:1` if using more
         than one gpu. Default is cpu.
@@ -395,14 +418,21 @@ def oneshot(
     :param log_dir: Path to save logs during oneshot run.
         Nothing is logged to file if None.
 
+    # Callback arguments
+    :param post_init_callback: Optional callback function called after MoE module
+        replacement but before calibration starts. Receives the model as argument.
+        Useful for loading delta checkpoints that contain MoE module parameters.
+
     :return: The calibrated PreTrainedModel
     """
 
-    # pass all args directly into Oneshot
+    # Pass all args directly into Oneshot (except post_init_callback).
     local_args = {
-        k: v for k, v in locals().items() if k not in ("local_args", "kwargs")
+        k: v
+        for k, v in locals().items()
+        if k not in ("local_args", "kwargs", "post_init_callback")
     }
     one_shot = Oneshot(**local_args, **kwargs)
-    one_shot()
+    one_shot(post_init_callback=post_init_callback)
 
     return one_shot.model
